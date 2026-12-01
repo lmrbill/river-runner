@@ -261,30 +261,54 @@
                 }
             }
             // Compose reads a touch as (clientX, clientY) minus the canvas's top-left corner, which
-            // is wrong once the app is turned. Before it sees a touch, its coordinates are replaced
-            // by the matching point of the unturned app: a point (u, v) of the app appears on
-            // screen at (width - v, u) from the turned box's corner.
-            var turned = false;
-            function mapTouches(e) {
-                if (!turned || typeof Touch === "undefined") return;
-                var dx = Object.getOwnPropertyDescriptor(Touch.prototype, "clientX");
-                var dy = Object.getOwnPropertyDescriptor(Touch.prototype, "clientY");
-                if (!dx || !dy || !dx.get || !dy.get) return;
-                var gx = dx.get, gy = dy.get;
-                var rect = (app.querySelector("canvas") || app).getBoundingClientRect();
-                [e.touches, e.targetTouches, e.changedTouches].forEach(function (list) {
-                    if (!list) return;
-                    for (var i = 0; i < list.length; i++) {
-                        var t = list[i], cx = gx.call(t), cy = gy.call(t);
-                        var u = cy - rect.top, v = rect.right - cx;
-                        Object.defineProperty(t, "clientX", { value: rect.left + u, configurable: true });
-                        Object.defineProperty(t, "clientY", { value: rect.top + v, configurable: true });
-                    }
-                });
+            // is wrong once the app is turned. So while the app is turned, Compose's own touch
+            // listeners on its canvas are handed a copy of each touch event whose touches carry
+            // the matching point of the unturned app: a point (u, v) of the app appears on screen
+            // at (width - v, u) from the turned box's corner. (Rewriting the browser's own Touch
+            // objects instead does not work on iPhone, so taps landed in the wrong place.)
+            var turned = false, lastTouch = 0;
+            function turnedTouch(t, rect) {
+                var cx = t.clientX, cy = t.clientY;
+                var x = Math.round(rect.left + (cy - rect.top)), y = Math.round(rect.top + (rect.right - cx));
+                return { identifier: t.identifier, clientX: x, clientY: y, pageX: x, pageY: y,
+                         screenX: t.screenX, screenY: t.screenY, force: typeof t.force === "number" ? t.force : 0,
+                         radiusX: t.radiusY, radiusY: t.radiusX, rotationAngle: 0, target: t.target };
             }
-            ["touchstart", "touchmove", "touchend", "touchcancel"].forEach(function (type) {
-                window.addEventListener(type, mapTouches, { capture: true, passive: true });
-            });
+            function turnedList(list, rect) {
+                var out = [];
+                for (var i = 0; list && i < list.length; i++) out.push(turnedTouch(list[i], rect));
+                out.item = function (i) { return i >= 0 && i < out.length ? out[i] : null; };
+                return out;
+            }
+            function turnedEvent(e, canvas) {
+                var rect = canvas.getBoundingClientRect();
+                var lists = { touches: turnedList(e.touches, rect), targetTouches: turnedList(e.targetTouches, rect),
+                              changedTouches: turnedList(e.changedTouches, rect) };
+                return new Proxy(e, { get: function (target, key) {
+                    if (Object.prototype.hasOwnProperty.call(lists, key)) return lists[key];
+                    var v = target[key];
+                    return typeof v === "function" ? v.bind(target) : v;
+                } });
+            }
+            if (typeof Proxy === "function" && typeof EventTarget === "function" && typeof HTMLCanvasElement === "function") {
+                var addListener = EventTarget.prototype.addEventListener;
+                EventTarget.prototype.addEventListener = function (type, fn, opts) {
+                    if (typeof fn === "function" && this instanceof HTMLCanvasElement && /^(touch|mouse)/.test(type)) {
+                        var handler = fn, canvas = this;
+                        fn = function (e) {
+                            if (e.type.charAt(0) === "t") {
+                                lastTouch = Date.now();
+                                if (turned) e = turnedEvent(e, canvas);
+                            } else if (turned && Date.now() - lastTouch < 1000) {
+                                // the mouse events Safari makes up after a tap would land unturned
+                                return;
+                            }
+                            return handler.call(this, e);
+                        };
+                    }
+                    return addListener.call(this, type, fn, opts);
+                };
+            }
             if (vv) { vv.addEventListener("resize", fit); vv.addEventListener("scroll", fit); }
             window.addEventListener("resize", fit);
             window.addEventListener("orientationchange", function () { fit(); setTimeout(fit, 300); setTimeout(fit, 800); });
